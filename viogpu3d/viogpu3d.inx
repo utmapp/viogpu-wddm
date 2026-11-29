@@ -40,6 +40,13 @@ INX_ARM64X_EC_SRCDISK
 INX_VK_ARM64X_NATIVE_SRCDISK
 INX_VK_ARM64X_EC_SRCDISK
 INX_WOW_SRCDISK
+INX_GL_SRCDISK
+INX_GL_ARM64X_NATIVE_SRCDISK
+INX_GL_ARM64X_EC_SRCDISK
+INX_GL_WOW_SRCDISK
+INX_DXIL_X64_SRCDISK
+INX_DXIL_ARM64_SRCDISK
+INX_DXIL_X86_SRCDISK
 
 [Manufacturer]
 %RHEL%=RHEL,NT$ARCH$
@@ -61,6 +68,13 @@ INX_ARM64X_EC_COPY
 INX_VK_ARM64X_NATIVE_COPY
 INX_VK_ARM64X_EC_COPY
 INX_WOW_COPY
+INX_GL_COPY
+INX_GL_ARM64X_NATIVE_COPY
+INX_GL_ARM64X_EC_COPY
+INX_GL_WOW_COPY
+INX_DXIL_X64_COPY
+INX_DXIL_ARM64_COPY
+INX_DXIL_X86_COPY
 
 [VioGpu3D_Inst]
 Include=msdv.inf
@@ -108,6 +122,11 @@ HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
 HKR,, UserModeDriverName,          %REG_MULTI_SZ%, "<>",%13%\neptune_umd.dll,%13%\neptune_umd.dll,%13%\neptune_umd.dll
 INX_WOW_UMDNAME
 HKR,, VulkanDriverName,            %REG_SZ%,       %13%\virtio_icd.json
+; The OpenGL ICD (Mesa's d3d12 driver on Neptune's Direct3D 12), when packaged.
+; dxgkrnl reports OpenGLVersion and OpenGLFlags to opengl32 only together with
+; OpenGLDriverName; the WOW64 values name the 32-bit ICD.
+INX_GL_REG
+INX_GL_WOW_REG
 
 HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Scheduler",EnablePreemption,%REG_DWORD%,0
 HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",TdrDebugMode,%REG_DWORD%,1

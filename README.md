@@ -110,6 +110,10 @@ flat directory that holds the user-mode files under their final names:
 | `neptune_umd_arm64.dll`, `neptune_umd_ec.dll` | optional pair: the two views behind an ARM64X `neptune_umd.dll` |
 | `vulkan_virtio_arm64.dll`, `vulkan_virtio_ec.dll` | optional pair: the two views behind an ARM64X `vulkan_virtio.dll` |
 | `neptune_umd_x86.dll` | optional: the 32-bit Direct3D driver for WOW64 applications |
+| `viogpu_gl.dll` | optional: the OpenGL ICD (Mesa's gallium d3d12 driver on the Direct3D 12 UMD) |
+| `viogpu_gl_arm64.dll`, `viogpu_gl_ec.dll` | optional pair: the two views behind an ARM64X `viogpu_gl.dll` |
+| `viogpu_gl_x86.dll` | optional: the 32-bit OpenGL ICD for WOW64 applications; needs `viogpu_gl.dll` |
+| `dxil_x64.dll`, `dxil_arm64.dll`, `dxil_x86.dll` | the Windows SDK's DXIL validator that each OpenGL ICD signs its shaders with: required with the ICD that loads it (the package's own architecture for `viogpu_gl.dll`, x64 for the ARM64X EC view, x86 for WOW64) |
 
 ```
 set VIOGPU_UMD_DIR=C:\path\to\umd
@@ -118,8 +122,10 @@ build.bat viogpu3d ARM64
 
 The build packages the required files, and every optional set that is present,
 next to `viogpu3d.sys` in `Install\<os>\<arch>\`, and generates an INF to
-match: an optional set adds its `SourceDisksFiles` and `CopyFiles` entries, and
-the 32-bit driver also adds the `UserModeDriverNameWow` registry value. The INF
+match: an optional set adds its `SourceDisksFiles` and `CopyFiles` entries, the
+32-bit driver also adds the `UserModeDriverNameWow` registry value, and the
+OpenGL ICDs add `OpenGLDriverName`, `OpenGLVersion` and `OpenGLFlags` (and
+their `Wow` forms for the 32-bit one). The INF
 is regenerated on every build, so it always describes the directory it was
 built against. A required file that is missing, half of a pair, or a file that
 does not apply to the target (ARM64X files outside an ARM64 build, the WOW64
@@ -139,6 +145,15 @@ What the optional files are for:
   WoW64 file-system redirection, so both drivers land in one directory, and it
   forbids renaming in `CopyFiles`. Without it, 32-bit applications fall back to
   WARP or fail to create a device.
+
+- **OpenGL.** Without an ICD, Windows serves OpenGL with Microsoft's software
+  "GDI Generic" OpenGL 1.1. With `viogpu_gl.dll`, OpenGL runs as OpenGL 4.x on
+  the adapter's Direct3D 12, as Microsoft's OpenGL Compatibility Pack does.
+  dxgkrnl reports `OpenGLVersion` and `OpenGLFlags` to opengl32 only together
+  with `OpenGLDriverName`, so the 32-bit ICD needs the 64-bit one. Each ICD
+  loads its DXIL validator from its own directory, under the name its build
+  gave it. On a host without Direct3D 12 the ICD offers no pixel formats, and
+  opengl32 falls back to GDI Generic as before.
 
 The INF registers no Direct3D 9 UMD. The D3D9 slot of `UserModeDriverName`
 is the token `<>`. dxgkrnl reports that token as "no driver", so the D3D9

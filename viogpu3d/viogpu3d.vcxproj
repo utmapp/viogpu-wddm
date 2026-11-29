@@ -521,6 +521,12 @@
          neptune_umd_arm64.dll + neptune_umd_ec.dll            ARM64X Direct3D views
          vulkan_virtio_arm64.dll + vulkan_virtio_ec.dll        ARM64X Vulkan views
          neptune_umd_x86.dll                                   WOW64 Direct3D driver
+         viogpu_gl.dll                                         OpenGL ICD
+         viogpu_gl_arm64.dll + viogpu_gl_ec.dll                ARM64X OpenGL views
+         viogpu_gl_x86.dll                                     WOW64 OpenGL ICD
+         dxil_x64.dll, dxil_arm64.dll, dxil_x86.dll            the OpenGL ICDs' DXIL
+                                                               validators, each packaged
+                                                               when present
 
        Without VIOGPU_UMD_DIR the driver still compiles and links, which is
        enough for working on it in Visual Studio, but no package is assembled. -->
@@ -531,6 +537,17 @@
     <UseNeptuneArm64x Condition="'$(UseUmd)'=='true' AND Exists('$(UmdDir)neptune_umd_ec.dll')">true</UseNeptuneArm64x>
     <UseVulkanArm64x Condition="'$(UseUmd)'=='true' AND Exists('$(UmdDir)vulkan_virtio_ec.dll')">true</UseVulkanArm64x>
     <UseNeptuneWow Condition="'$(UseUmd)'=='true' AND Exists('$(UmdDir)neptune_umd_x86.dll')">true</UseNeptuneWow>
+    <UseGl Condition="'$(UseUmd)'=='true' AND Exists('$(UmdDir)viogpu_gl.dll')">true</UseGl>
+    <UseGlArm64x Condition="'$(UseUmd)'=='true' AND Exists('$(UmdDir)viogpu_gl_ec.dll')">true</UseGlArm64x>
+    <UseGlWow Condition="'$(UseUmd)'=='true' AND Exists('$(UmdDir)viogpu_gl_x86.dll')">true</UseGlWow>
+    <!-- The DXIL validator each packaged ICD loads: the platform's own for
+         viogpu_gl.dll, x64 for the ARM64X EC view, x86 for WOW64. -->
+    <NeedDxilX64 Condition="('$(UseGl)'=='true' AND '$(Platform)'=='x64') OR '$(UseGlArm64x)'=='true'">true</NeedDxilX64>
+    <NeedDxilArm64 Condition="'$(UseGl)'=='true' AND '$(Platform)'=='ARM64'">true</NeedDxilArm64>
+    <NeedDxilX86 Condition="'$(UseGlWow)'=='true'">true</NeedDxilX86>
+    <UseDxilX64 Condition="'$(NeedDxilX64)'=='true' AND Exists('$(UmdDir)dxil_x64.dll')">true</UseDxilX64>
+    <UseDxilArm64 Condition="'$(NeedDxilArm64)'=='true' AND Exists('$(UmdDir)dxil_arm64.dll')">true</UseDxilArm64>
+    <UseDxilX86 Condition="'$(NeedDxilX86)'=='true' AND Exists('$(UmdDir)dxil_x86.dll')">true</UseDxilX86>
   </PropertyGroup>
   <PropertyGroup Condition="'$(UseUmd)'!='true'">
     <Feature_PackOne>false</Feature_PackOne>
@@ -541,6 +558,12 @@
     <UmdFile Condition="'$(UseNeptuneArm64x)'=='true'" Include="$(UmdDir)neptune_umd_arm64.dll;$(UmdDir)neptune_umd_ec.dll" />
     <UmdFile Condition="'$(UseVulkanArm64x)'=='true'" Include="$(UmdDir)vulkan_virtio_arm64.dll;$(UmdDir)vulkan_virtio_ec.dll" />
     <UmdFile Condition="'$(UseNeptuneWow)'=='true'" Include="$(UmdDir)neptune_umd_x86.dll" />
+    <UmdFile Condition="'$(UseGl)'=='true'" Include="$(UmdDir)viogpu_gl.dll" />
+    <UmdFile Condition="'$(UseGlArm64x)'=='true'" Include="$(UmdDir)viogpu_gl_arm64.dll;$(UmdDir)viogpu_gl_ec.dll" />
+    <UmdFile Condition="'$(UseGlWow)'=='true'" Include="$(UmdDir)viogpu_gl_x86.dll" />
+    <UmdFile Condition="'$(UseDxilX64)'=='true'" Include="$(UmdDir)dxil_x64.dll" />
+    <UmdFile Condition="'$(UseDxilArm64)'=='true'" Include="$(UmdDir)dxil_arm64.dll" />
+    <UmdFile Condition="'$(UseDxilX86)'=='true'" Include="$(UmdDir)dxil_x86.dll" />
     <FilesToPackage Include="@(UmdFile)">
       <PackageRelativeDirectory>
       </PackageRelativeDirectory>
@@ -592,13 +615,71 @@
     <Substitution Include="INX_WOW_UMDNAME">
       <ReplaceWith Condition="'$(UseNeptuneWow)'=='true'">HKR,, UserModeDriverNameWow,       %25REG_MULTI_SZ%25, &quot;&lt;&gt;&quot;,%2513%25\neptune_umd_x86.dll,%2513%25\neptune_umd_x86.dll,%2513%25\neptune_umd_x86.dll</ReplaceWith>
     </Substitution>
+    <!-- The OpenGL ICD and its DXIL validators. Like the 32-bit Direct3D
+         driver, every architecture has its own file name in the one
+         DriverStore directory. -->
+    <Substitution Include="INX_GL_SRCDISK">
+      <ReplaceWith Condition="'$(UseGl)'=='true'">viogpu_gl.dll = 1,,</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_GL_ARM64X_NATIVE_SRCDISK">
+      <ReplaceWith Condition="'$(UseGlArm64x)'=='true'">viogpu_gl_arm64.dll = 1,,</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_GL_ARM64X_EC_SRCDISK">
+      <ReplaceWith Condition="'$(UseGlArm64x)'=='true'">viogpu_gl_ec.dll = 1,,</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_GL_WOW_SRCDISK">
+      <ReplaceWith Condition="'$(UseGlWow)'=='true'">viogpu_gl_x86.dll = 1,,</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_DXIL_X64_SRCDISK">
+      <ReplaceWith Condition="'$(UseDxilX64)'=='true'">dxil_x64.dll = 1,,</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_DXIL_ARM64_SRCDISK">
+      <ReplaceWith Condition="'$(UseDxilArm64)'=='true'">dxil_arm64.dll = 1,,</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_DXIL_X86_SRCDISK">
+      <ReplaceWith Condition="'$(UseDxilX86)'=='true'">dxil_x86.dll = 1,,</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_GL_COPY">
+      <ReplaceWith Condition="'$(UseGl)'=='true'">viogpu_gl.dll,,,0</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_GL_ARM64X_NATIVE_COPY">
+      <ReplaceWith Condition="'$(UseGlArm64x)'=='true'">viogpu_gl_arm64.dll,,,0</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_GL_ARM64X_EC_COPY">
+      <ReplaceWith Condition="'$(UseGlArm64x)'=='true'">viogpu_gl_ec.dll,,,0</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_GL_WOW_COPY">
+      <ReplaceWith Condition="'$(UseGlWow)'=='true'">viogpu_gl_x86.dll,,,0</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_DXIL_X64_COPY">
+      <ReplaceWith Condition="'$(UseDxilX64)'=='true'">dxil_x64.dll,,,0</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_DXIL_ARM64_COPY">
+      <ReplaceWith Condition="'$(UseDxilArm64)'=='true'">dxil_arm64.dll,,,0</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_DXIL_X86_COPY">
+      <ReplaceWith Condition="'$(UseDxilX86)'=='true'">dxil_x86.dll,,,0</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_GL_REG">
+      <ReplaceWith Condition="'$(UseGl)'=='true'">HKR,, OpenGLDriverName,            %25REG_MULTI_SZ%25, %2513%25\viogpu_gl.dll&#xD;&#xA;HKR,, OpenGLVersion,               %25REG_DWORD%25,    1&#xD;&#xA;HKR,, OpenGLFlags,                 %25REG_DWORD%25,    1</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_GL_WOW_REG">
+      <ReplaceWith Condition="'$(UseGlWow)'=='true'">HKR,, OpenGLDriverNameWow,         %25REG_MULTI_SZ%25, %2513%25\viogpu_gl_x86.dll&#xD;&#xA;HKR,, OpenGLVersionWow,            %25REG_DWORD%25,    1&#xD;&#xA;HKR,, OpenGLFlagsWow,              %25REG_DWORD%25,    1</ReplaceWith>
+    </Substitution>
   </ItemGroup>
   <Target Name="CheckUmdDir" BeforeTargets="PrepareForBuild">
     <Warning Condition="'$(UseUmd)'!='true'" Text="VIOGPU_UMD_DIR is not set: building viogpu3d.sys without assembling a driver package. See README.md." />
     <Error Condition="'$(UseUmd)'=='true' AND !Exists('%(UmdFile.FullPath)')" Text="VIOGPU_UMD_DIR: %(UmdFile.Identity) is missing." />
     <Error Condition="'$(UseUmd)'=='true' AND Exists('$(UmdDir)neptune_umd_arm64.dll') AND '$(UseNeptuneArm64x)'!='true'" Text="VIOGPU_UMD_DIR: neptune_umd_arm64.dll is present without neptune_umd_ec.dll." />
     <Error Condition="'$(UseUmd)'=='true' AND Exists('$(UmdDir)vulkan_virtio_arm64.dll') AND '$(UseVulkanArm64x)'!='true'" Text="VIOGPU_UMD_DIR: vulkan_virtio_arm64.dll is present without vulkan_virtio_ec.dll." />
-    <Error Condition="('$(UseNeptuneArm64x)'=='true' OR '$(UseVulkanArm64x)'=='true') AND '$(Platform)'!='ARM64'" Text="VIOGPU_UMD_DIR holds ARM64X user-mode files, which only an ARM64 driver can package." />
+    <Error Condition="('$(UseNeptuneArm64x)'=='true' OR '$(UseVulkanArm64x)'=='true' OR '$(UseGlArm64x)'=='true') AND '$(Platform)'!='ARM64'" Text="VIOGPU_UMD_DIR holds ARM64X user-mode files, which only an ARM64 driver can package." />
+    <Error Condition="'$(UseUmd)'=='true' AND Exists('$(UmdDir)viogpu_gl_arm64.dll') AND '$(UseGlArm64x)'!='true'" Text="VIOGPU_UMD_DIR: viogpu_gl_arm64.dll is present without viogpu_gl_ec.dll." />
+    <Error Condition="'$(UseGlArm64x)'=='true' AND '$(UseGl)'!='true'" Text="VIOGPU_UMD_DIR: viogpu_gl_ec.dll is present without viogpu_gl.dll, the ARM64X stub in front of it." />
+    <Error Condition="'$(UseGlWow)'=='true' AND '$(UseGl)'!='true'" Text="VIOGPU_UMD_DIR: viogpu_gl_x86.dll is present without viogpu_gl.dll; dxgkrnl reports the WOW64 OpenGL ICD's version and flags only with the 64-bit one." />
+    <Error Condition="'$(UseGlWow)'=='true' AND '$(Platform)'=='Win32'" Text="VIOGPU_UMD_DIR holds viogpu_gl_x86.dll, the WOW64 OpenGL ICD of a 64-bit package; a 32-bit driver packages it as viogpu_gl.dll." />
+    <Error Condition="'$(NeedDxilX64)'=='true' AND '$(UseDxilX64)'!='true'" Text="VIOGPU_UMD_DIR: the OpenGL ICD needs dxil_x64.dll, the DXIL validator it signs its shaders with." />
+    <Error Condition="'$(NeedDxilArm64)'=='true' AND '$(UseDxilArm64)'!='true'" Text="VIOGPU_UMD_DIR: the OpenGL ICD needs dxil_arm64.dll, the DXIL validator it signs its shaders with." />
+    <Error Condition="'$(NeedDxilX86)'=='true' AND '$(UseDxilX86)'!='true'" Text="VIOGPU_UMD_DIR: the 32-bit OpenGL ICD needs dxil_x86.dll, the DXIL validator it signs its shaders with." />
     <Error Condition="'$(UseNeptuneWow)'=='true' AND '$(Platform)'=='Win32'" Text="VIOGPU_UMD_DIR holds neptune_umd_x86.dll, the WOW64 driver of a 64-bit package; a 32-bit driver packages it as neptune_umd.dll." />
   </Target>
   <!-- Revision stamps.
