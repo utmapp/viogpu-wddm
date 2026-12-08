@@ -162,6 +162,9 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
     // complete without executing the DMA body.
     BOOLEAN m_NullRendering;
     BOOLEAN m_KmdAuthored;
+    // Set when PRESENT_WAIT releases the commander's single running slot before
+    // parking so the `end:` epilogue does not call CommandFinished() twice.
+    BOOLEAN m_SlotReleased;
 
     // Outstanding async submissions where `this` is the complete_ctx.
     // Tracked so the dtor can assert no callback is still pending.

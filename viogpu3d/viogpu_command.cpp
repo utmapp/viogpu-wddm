@@ -23,6 +23,7 @@ VioGpuCommand::VioGpuCommand(VioGpuAdapter *adapter)
     m_EngineOrdinal = 0;
     m_NullRendering = FALSE;
     m_KmdAuthored = FALSE;
+    m_SlotReleased = FALSE;
     m_pendingCallbacks = 0;
     m_notified = 0;
     m_pDmaBuffer = NULL;
@@ -440,6 +441,16 @@ void VioGpuCommand::Run()
                     }
                     ULONGLONG token;
                     RtlCopyMemory(&token, cmdBody, sizeof(token));
+                    // Release the commander's running slot before parking when
+                    // no trailing commands remain in this DMA buffer, so
+                    // subsequent packets (including npt_ring_notify submits
+                    // needed to wake the host ring thread) are not blocked;
+                    // m_Win still holds back DMA_COMPLETED past m_FenceId.
+                    if (!m_SlotReleased && m_pCommand >= m_pEnd)
+                    {
+                        m_SlotReleased = TRUE;
+                        m_pCommander->CommandFinished();
+                    }
                     AddPending();
                     m_pAdapter->PresentWaitConsume(token, VioGpuCommand::QueueRunningCb, this, m_FenceId);
                     return;
@@ -647,7 +658,10 @@ end:
     // (NullRendering, empty bodies) have no DPC callback and retire here.
     NotifyCompletion();
 
-    m_pCommander->CommandFinished();
+    if (!m_SlotReleased)
+    {
+        m_pCommander->CommandFinished();
+    }
 
     delete this;
 }
@@ -905,6 +919,19 @@ void VioGpuCommander::Stop()
 
     ObDereferenceObject(m_pWorkThread);
     m_pWorkThread = NULL;
+
+    // Drain any commands remaining in the running or submitted queues after
+    // the worker thread exits (e.g. flushed present-wait commands re-queued
+    // while m_bStopWorkThread was being observed).
+    while (VioGpuCommand *cmd = DequeueRunning())
+    {
+        cmd->FreeUnrun();
+    }
+    while (VioGpuCommand *cmd = DequeueSubmitted())
+    {
+        cmd->FreeUnrun();
+    }
+    m_running = 0;
 
     FreeStamped(NULL);
 }

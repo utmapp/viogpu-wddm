@@ -309,6 +309,9 @@ UINT VioGpuAdapter::ResetFenceStateFromTimeout(void)
         MFenceMapUnpin(d->Phys); // dropped unwritten: dxgkrnl re-owns the packet
         delete d;
     }
+    // Release any parked present-wait consumers and advance the retirement
+    // floor so pre-reset tokens cannot strand packets across a TDR reset.
+    PresentWaitFlushAll(TRUE);
     return ctx.FenceId;
 }
 
@@ -380,6 +383,9 @@ void VioGpuAdapter::ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engi
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("<---> %s preempt fence %u PENDING until fence %u completes\n",
                   __FUNCTION__, preemptFenceId, target));
+        // Unpark any present-wait consumers so a pending preemption is never
+        // stalled behind a token wait.
+        PresentWaitFlushAll(FALSE);
     }
 }
 
@@ -679,9 +685,12 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
 NTSTATUS VioGpuAdapter::StopDevice(VOID)
 {
     PAGED_CODE();
+    m_Flags.DriverStarted = FALSE;
+    // Flush parked present-wait consumers before stopping the commander so
+    // re-queued commands drain cleanly and no new waits park while stopping.
+    PresentWaitFlushAll(TRUE);
     commander.Stop();
 
-    m_Flags.DriverStarted = FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -1973,7 +1982,7 @@ void VioGpuAdapter::PresentWaitConsume(ULONGLONG token, void (*cb)(void *, void 
     {
         KIRQL oldIrql;
         KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
-        if (PresentTokenRetiredLocked(token))
+        if (!IsDriverActive() || !PresentTokenPendingLocked(token))
         {
             immediate = TRUE;
         }
@@ -2029,6 +2038,36 @@ void VioGpuAdapter::PresentWaitSweep(void)
     while (!IsListEmpty(&fired))
     {
         PRESENT_WAIT_CONSUMER *w = CONTAINING_RECORD(RemoveHeadList(&fired), PRESENT_WAIT_CONSUMER, Entry);
+        w->Cb(w->Ctx, NULL, NULL);
+        delete w;
+    }
+}
+
+// Unconditionally complete every parked present-wait consumer (used on TDR
+// reset, pending preemption, and device stop).  <= DISPATCH_LEVEL.
+void VioGpuAdapter::PresentWaitFlushAll(BOOLEAN advanceFloor)
+{
+    LIST_ENTRY flushed;
+    InitializeListHead(&flushed);
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
+    if (advanceFloor)
+    {
+        m_PresentTokenDone = m_PresentTokenNext;
+        RtlZeroMemory(m_PresentTokenRetiredBits, sizeof(m_PresentTokenRetiredBits));
+        RtlZeroMemory(m_PresentTokenPendingBits, sizeof(m_PresentTokenPendingBits));
+    }
+    while (!IsListEmpty(&m_PresentWaitList))
+    {
+        InsertTailList(&flushed, RemoveHeadList(&m_PresentWaitList));
+    }
+    KeReleaseSpinLock(&m_PresentTokenLock, oldIrql);
+
+    while (!IsListEmpty(&flushed))
+    {
+        PRESENT_WAIT_CONSUMER *w =
+            CONTAINING_RECORD(RemoveHeadList(&flushed), PRESENT_WAIT_CONSUMER, Entry);
         w->Cb(w->Ctx, NULL, NULL);
         delete w;
     }
@@ -2110,24 +2149,24 @@ VOID VioGpuAdapter::GateExpiryDpcRoutine(_In_ struct _KDPC *Dpc,
         delete CONTAINING_RECORD(RemoveHeadList(&reaped), GATE_TOKEN_CTX, Entry);
     }
 
-    // Same deadline for packet-gated presents: a present token that never
-    // retires (dead host worker) must not park its packet into dxgkrnl's
-    // TDR budget either.
+    // Same deadline discipline for packet-gated presents, with a tighter 500 ms
+    // ceiling so a dead host worker cannot push into dxgkrnl's 2.0 s TDR budget.
     LIST_ENTRY expiredPresents;
     InitializeListHead(&expiredPresents);
+    const ULONGLONG nowPresents = KeQueryInterruptTime();
     KeAcquireSpinLock(&a->m_PresentTokenLock, &oldIrql);
     for (LIST_ENTRY *e = a->m_PresentWaitList.Flink; e != &a->m_PresentWaitList;)
     {
         PRESENT_WAIT_CONSUMER *w = CONTAINING_RECORD(e, PRESENT_WAIT_CONSUMER, Entry);
         e = e->Flink;
-        if (now - w->ParkTime < VIOGPU_GATE_PARK_DEADLINE_100NS)
+        if (nowPresents <= w->ParkTime || nowPresents - w->ParkTime < VIOGPU_PRESENT_WAIT_DEADLINE_100NS)
         {
             continue;
         }
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("%s: present token %llu parked %llu ms > deadline; completing its "
                   "DMA EARLY (host worker dead or badly stalled)\n",
-                  __FUNCTION__, w->Token, (now - w->ParkTime) / 10000ULL));
+                  __FUNCTION__, w->Token, (nowPresents - w->ParkTime) / 10000ULL));
         RemoveEntryList(&w->Entry);
         InsertTailList(&expiredPresents, &w->Entry);
     }

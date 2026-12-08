@@ -414,6 +414,11 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
 
     ULONGLONG PresentTokenSubmit(void)
     {
+        // Acquire the lock before incrementing m_PresentTokenNext so observers
+        // cannot see a newly issued token before its retired/pending bits are
+        // initialised.
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
         ULONGLONG token = (ULONGLONG)InterlockedIncrement64(&m_PresentTokenNext);
         // Clear this token's ring slot before handing it out.  Bits are
         // normally cleared as the contiguous watermark absorbs them, but a
@@ -421,10 +426,10 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         // responses) stalls that watermark, and the slot would still hold the
         // bit set by token-RING when the ring laps -- reading the new token as
         // already retired.  Clearing on issue makes the ring self-healing.
-        KIRQL oldIrql;
-        KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
-        m_PresentTokenRetiredBits[(token % VIOGPU_PRESENT_TOKEN_RING) / 64] &=
-            ~(1ULL << (token % 64));
+        const ULONG wordIdx = (ULONG)((token % VIOGPU_PRESENT_TOKEN_RING) / 64);
+        const ULONGLONG bitMask = 1ULL << (token % 64);
+        m_PresentTokenRetiredBits[wordIdx] &= ~bitMask;
+        m_PresentTokenPendingBits[wordIdx] |= bitMask;
         KeReleaseSpinLock(&m_PresentTokenLock, oldIrql);
         return token;
     }
@@ -566,6 +571,8 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         }
         KIRQL oldIrql;
         KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
+        m_PresentTokenPendingBits[(token % VIOGPU_PRESENT_TOKEN_RING) / 64] &=
+            ~(1ULL << (token % 64));
         if ((LONG64)token > m_PresentTokenDone)
         {
             m_PresentTokenRetiredBits[(token % VIOGPU_PRESENT_TOKEN_RING) / 64] |=
@@ -614,6 +621,11 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     // Fire every parked consumer whose token has retired.  Called after each
     // PresentTokenRetire (and from the expiry DPC for deadline sweeps).
     void PresentWaitSweep(void);
+    // Unconditionally complete every parked present-wait consumer (e.g. on TDR
+    // reset, pending preemption, or device stop).  When advanceFloor is TRUE,
+    // advance m_PresentTokenDone to m_PresentTokenNext and clear bitmaps so
+    // pre-reset tokens are treated as retired.  <= DISPATCH_LEVEL.
+    void PresentWaitFlushAll(BOOLEAN advanceFloor);
     LIST_ENTRY m_PresentWaitList; // guarded by m_PresentTokenLock
 
     // Per-escape completion context, carried through SubmitCommand to
@@ -686,8 +698,9 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     // degraded, recoverable -- instead of bugchecking the OS.  The
     // deadline + scan period must stay comfortably inside dxgkrnl's
     // TdrDelay (2 s); healthy gate holds measure in the 10s-100s of ms.
-    static const ULONGLONG VIOGPU_GATE_PARK_DEADLINE_100NS = 12000000ULL; // 1.2 s
-    static const LONG VIOGPU_GATE_EXPIRY_PERIOD_MS = 400;
+    static const ULONGLONG VIOGPU_GATE_PARK_DEADLINE_100NS = 12000000ULL;    // 1.2 s
+    static const ULONGLONG VIOGPU_PRESENT_WAIT_DEADLINE_100NS = 5000000ULL; // 500 ms
+    static const LONG VIOGPU_GATE_EXPIRY_PERIOD_MS = 100;
     static VOID GateExpiryDpcRoutine(_In_ struct _KDPC *Dpc,
                                      _In_opt_ PVOID DeferredContext,
                                      _In_opt_ PVOID SystemArgument1,
@@ -829,10 +842,30 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
                 (1ULL << (token % 64))) != 0;
     }
 
+    // Caller holds m_PresentTokenLock.
+    BOOLEAN PresentTokenPendingLocked(ULONGLONG token)
+    {
+        if (token == 0)
+        {
+            return FALSE;
+        }
+        if (token > (ULONGLONG)InterlockedCompareExchange64(&m_PresentTokenNext, 0, 0))
+        {
+            return FALSE;
+        }
+        if (PresentTokenRetiredLocked(token))
+        {
+            return FALSE;
+        }
+        return (m_PresentTokenPendingBits[(token % VIOGPU_PRESENT_TOKEN_RING) / 64] &
+                (1ULL << (token % 64))) != 0;
+    }
+
     volatile LONG64 m_PresentTokenNext = 0;
     volatile LONG64 m_PresentTokenDone = 0;   // contiguous watermark
     KSPIN_LOCK m_PresentTokenLock;
     ULONGLONG m_PresentTokenRetiredBits[VIOGPU_PRESENT_TOKEN_RING / 64] = {};
+    ULONGLONG m_PresentTokenPendingBits[VIOGPU_PRESENT_TOKEN_RING / 64] = {};
 
     BOOLEAN CheckHardware();
     NTSTATUS WriteRegistryString(_In_ HANDLE DevInstRegKeyHandle, _In_ PCWSTR pszwValueName, _In_ PCSTR pszValue);
