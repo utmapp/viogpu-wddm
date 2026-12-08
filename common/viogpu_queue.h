@@ -105,9 +105,9 @@ class VioGpuBuf
     PGPU_VBUFFER GetBuf(_In_ int size, _In_ int resp_size, _In_opt_ void *resp_buf);
     void FreeBuf(_In_ PGPU_VBUFFER pbuf);
     BOOLEAN Init(_In_ UINT cnt);
+    void Close(void);
 
   private:
-    void Close(void);
 
   private:
     LIST_ENTRY m_FreeBufs;
