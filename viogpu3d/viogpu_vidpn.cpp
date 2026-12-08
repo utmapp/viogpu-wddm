@@ -79,12 +79,6 @@ VioGpuVidPN::~VioGpuVidPN()
 
     DestroyFrameBufferObj(TRUE);
 
-    if (m_sourceRes)
-    {
-        m_sourceRes->Release();
-        m_sourceRes = NULL;
-    }
-
     delete[] m_ModeInfo;
     delete[] m_ModeNumbers;
 
@@ -95,30 +89,15 @@ VioGpuVidPN::~VioGpuVidPN()
     m_ModeInfo = NULL;
     m_ModeNumbers = NULL;
 
-    // The PnP-stop path has already stopped the thread and dropped the
-    // reference; dereferencing it a second time underflows the thread
-    // object's refcount.
-    if (m_pFlipThread)
-    {
-        m_shouldFlipStop = true;
-        KeSetEvent(&m_flipReadyEvent, IO_NO_INCREMENT, FALSE);
-
-        KeWaitForSingleObject(m_pFlipThread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(m_pFlipThread);
-        m_pFlipThread = NULL;
-    }
+    StopFlipThread();
 
     // The thread is gone, so nothing re-arms the timer; cancel it and wait
     // for an in-flight callback before the event it signals goes away.
-    if (m_vsyncTimer)
+    if (m_vsyncTimer && !m_flipThreadLeaked)
     {
         ExDeleteTimer(m_vsyncTimer, TRUE, TRUE, NULL);
         m_vsyncTimer = NULL;
     }
-
-    // Non-paged: instructions executed while m_sourceLock is held must not
-    // fault, and this destructor is PAGE code.
-    FlipQueueClear();
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
 }
@@ -205,7 +184,10 @@ NTSTATUS VioGpuVidPN::Start(ULONG *pNumberOfViews, ULONG *pNumberOfChildren)
     }
 
     HANDLE threadHandle = 0;
+    m_flipThreadLeaked = FALSE;
     m_shouldFlipStop = false;
+    KeClearEvent(&m_flipReadyEvent);
+    KeClearEvent(&m_vsyncEvent);
     Status = PsCreateSystemThread(&threadHandle, (ACCESS_MASK)0, NULL, (HANDLE)0, NULL, VioGpuVidPN::FlipThread, this);
 
     ObReferenceObjectByHandle(threadHandle, THREAD_ALL_ACCESS, NULL, KernelMode, (PVOID *)(&m_pFlipThread), NULL);
@@ -236,48 +218,65 @@ NTSTATUS VioGpuVidPN::AcquirePostDisplayOwnership()
     return Status;
 }
 
+void VioGpuVidPN::StopFlipThread(void)
+{
+    PAGED_CODE();
+
+    m_shouldFlipStop = TRUE;
+    KeMemoryBarrier();
+    KeSetEvent(&m_flipReadyEvent, IO_NO_INCREMENT, FALSE);
+
+    // Guard + NULL after the deref: Stop can precede ReleasePostDisplayOwnership
+    // or ~VioGpuVidPN, so repeated calls must be idempotent; bound the wait
+    // so a wedged host cannot hang PnP stop/remove indefinitely.
+    if (m_pFlipThread != NULL && !m_flipThreadLeaked)
+    {
+        LARGE_INTEGER timeout = {0};
+        timeout.QuadPart = Int32x32To64(1000, -10000);
+        BOOLEAN exited = FALSE;
+
+        for (UINT i = 0; i < 5; i++)
+        {
+            if (KeWaitForSingleObject(m_pFlipThread, Executive, KernelMode, FALSE, &timeout) != STATUS_TIMEOUT)
+            {
+                exited = TRUE;
+                break;
+            }
+            DbgPrint(TRACE_LEVEL_FATAL, ("---> flip thread has not exited after 1s; still waiting\n"));
+            KeSetEvent(&m_flipReadyEvent, IO_NO_INCREMENT, FALSE);
+        }
+
+        if (!exited)
+        {
+            DbgPrint(TRACE_LEVEL_FATAL, ("---> Failed to exit the flip thread; leaking it to avoid a UAF\n"));
+            m_flipThreadLeaked = TRUE;
+            VioGpuDbgBreak();
+        }
+        else
+        {
+            ObDereferenceObject(m_pFlipThread);
+            m_pFlipThread = NULL;
+        }
+    }
+
+    // Drop the latched primary and any pending flips while ctrlQueue and
+    // m_GpuBuf are still alive (non-paged helpers guard m_sourceLock).
+    FlipQueueClear();
+    VioGpuAllocation *oldRes = TakeSourceRes();
+    if (oldRes != NULL)
+    {
+        oldRes->Release();
+    }
+    InterlockedExchange(&m_shouldFlip, 0);
+}
+
 void VioGpuVidPN::ReleasePostDisplayOwnership(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
                                               DXGK_DISPLAY_INFORMATION *pDisplayInfo)
 {
     D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId = FindSourceForTarget(TargetId, TRUE);
     m_sourceAddress.QuadPart = 0;
 
-    LARGE_INTEGER timeout = {0};
-    timeout.QuadPart = Int32x32To64(1000, -10000);
-
-    m_shouldFlipStop = TRUE;
-    KeSetEvent(&m_flipReadyEvent, IO_NO_INCREMENT, FALSE);
-
-    // Guard + NULL after the deref: Stop can precede this DDI (Stop-then-
-    // Remove, failed bring-up, ownership handback), in which case the
-    // thread is already gone; and ~VioGpuVidPN would otherwise dereference
-    // the same thread object a second time (REFERENCE_BY_POINTER).
-    if (m_pFlipThread)
-    {
-        // The caller destroys the VidPN once this returns, and the flip thread
-        // publishes into it (m_displayedAddress) until it exits, so returning
-        // before it does leaves those writes landing in freed pool.  The thread
-        // observes m_shouldFlipStop within one vsync period; this DDI is called
-        // at PASSIVE_LEVEL, where waiting for it indefinitely is legal.
-        while (KeWaitForSingleObject(m_pFlipThread, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT)
-        {
-            DbgPrint(TRACE_LEVEL_FATAL, ("---> flip thread has not exited after 1s; still waiting\n"));
-            VioGpuDbgBreak();
-        }
-
-        ObDereferenceObject(m_pFlipThread);
-        m_pFlipThread = NULL;
-    }
-
-    // The flip thread is gone: drop the latched primary and any pending
-    // flip, so a later Start cannot scan out a resource the virtio reset
-    // took away from the host (TryPromoteFlip shows whatever is latched).
-    if (m_sourceRes)
-    {
-        m_sourceRes->Release();
-        m_sourceRes = NULL;
-    }
-    m_shouldFlip = 0;
+    StopFlipThread();
 
     BlackOutScreen(&m_CurrentModes[SourceId]);
     DestroyFrameBufferObj(TRUE);
@@ -2932,6 +2931,15 @@ void VioGpuVidPN::FlipQueueClear()
     KIRQL oldIrql = AcquireSourceLock();
     FlipQueueClearLocked();
     ReleaseSourceLock(oldIrql);
+}
+
+VioGpuAllocation *VioGpuVidPN::TakeSourceRes()
+{
+    KIRQL oldIrql = AcquireSourceLock();
+    VioGpuAllocation *res = m_sourceRes;
+    m_sourceRes = NULL;
+    ReleaseSourceLock(oldIrql);
+    return res;
 }
 
 NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress)

@@ -72,6 +72,10 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
     // mapping without performing the write.  Its allocations are not
     // touched, so it is safe after they are destroyed.
     void FreeUnrun();
+    // Complete a queued command during adapter teardown: publish any deferred
+    // monitored-fence value so waiters are not stranded, then free allocations
+    // and delete this command.
+    void CompleteForTeardown();
 
     void PrepareSubmit(const DXGKARG_SUBMITCOMMAND *pSubmitCommand);
     void PrepareSubmitVirtual(const DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand);
@@ -213,6 +217,7 @@ class VioGpuCommander
 
     NTSTATUS Start();
     void Stop();
+    void DrainQueues();
 
     void CommandFinished();
 
@@ -238,6 +243,14 @@ class VioGpuCommander
     // below dropThrough (dxgkrnl re-owns and resubmits those); 0 resumes
     // without discarding.  Callable at DISPATCH (the completion DPC).
     void PreemptRelease(UINT dropThrough);
+
+#pragma code_seg(push)
+#pragma code_seg()
+    BOOLEAN IsPreemptHeld() const
+    {
+        return InterlockedCompareExchange(const_cast<volatile LONG *>(&m_PreemptHeld), 0, 0) != 0 ? TRUE : FALSE;
+    }
+#pragma code_seg(pop)
 
     // Build -> submit hand-off.  A build-phase DDI registers its command and
     // writes the returned cookie into the packet's private data; the submit
@@ -279,6 +292,7 @@ class VioGpuCommander
 
     // Under m_Lock.
     BOOLEAN m_PreemptHold;
+    volatile LONG m_PreemptHeld;
     UINT m_LastDequeuedFenceId;
     BOOLEAN m_DropActive;
     UINT m_DropThroughFenceId;

@@ -704,6 +704,23 @@ void VioGpuCommand::FreeUnrun()
     delete this;
 }
 
+void VioGpuCommand::CompleteForTeardown()
+{
+    PAGED_CODE();
+
+    if (m_MFenceKva != NULL)
+    {
+        *m_MFenceKva = m_MFenceValue;
+        KeMemoryBarrier();
+        m_pAdapter->MFenceMapUnpin(m_MFencePhys);
+        m_MFenceKva = NULL;
+        m_MFencePhys = 0;
+    }
+    delete[] m_allocations;
+    m_allocations = NULL;
+    delete this;
+}
+
 template <typename T> NTSTATUS VioGpuCommand::AttachAllocations(T *allocations, UINT allocationListLength)
 {
     PAGED_CODE();
@@ -800,7 +817,7 @@ void VioGpuCommand::QueueRunningCb(void *cmd, void *, void *)
         // engine (submitted==completed). The worker still re-enters Run() to do
         // the paged cleanup (delete); its NotifyCompletion() is a
         // guarded no-op.
-        if (self->m_pCommand >= self->m_pEnd)
+        if (!self->m_pAdapter->IsStopping() && self->m_pCommand >= self->m_pEnd)
         {
             self->NotifyCompletion();
         }
@@ -833,6 +850,7 @@ VioGpuCommander::VioGpuCommander(VioGpuAdapter *pAdapter)
     m_StampCounter = 0;
     m_StampSecret = 0;
     m_PreemptHold = FALSE;
+    m_PreemptHeld = 0;
     m_LastDequeuedFenceId = 0;
     m_DropActive = FALSE;
     m_DropThroughFenceId = 0;
@@ -842,6 +860,13 @@ NTSTATUS VioGpuCommander::Start()
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+
+    m_bStopWorkThread = FALSE;
+    m_running = 0;
+    m_PreemptHold = FALSE;
+    m_DropActive = FALSE;
+    m_DropThroughFenceId = 0;
+    InterlockedExchange(&m_PreemptHeld, 0);
 
     HANDLE threadHandle = 0;
 
@@ -905,31 +930,36 @@ void VioGpuCommander::Stop()
 
     // Idempotent: Stop runs both from the StartDevice error path and from
     // DxgkDdiStopDevice, and the thread only exists after a successful Start.
-    if (m_pWorkThread == NULL)
+    if (m_pWorkThread != NULL)
     {
-        return;
+        if (KeWaitForSingleObject(m_pWorkThread, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT)
+        {
+            DbgPrint(TRACE_LEVEL_FATAL, ("---> Failed to exit the worker thread; leaking it to avoid a UAF\n"));
+            VioGpuDbgBreak();
+            return;
+        }
+
+        ObDereferenceObject(m_pWorkThread);
+        m_pWorkThread = NULL;
     }
 
-    if (KeWaitForSingleObject(m_pWorkThread, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT)
-    {
-        DbgPrint(TRACE_LEVEL_FATAL, ("---> Failed to exit the worker thread; leaking it to avoid a UAF\n"));
-        VioGpuDbgBreak();
-        return;
-    }
+    InterlockedExchange(&m_PreemptHeld, 0);
+    DrainQueues();
+}
 
-    ObDereferenceObject(m_pWorkThread);
-    m_pWorkThread = NULL;
+void VioGpuCommander::DrainQueues()
+{
+    PAGED_CODE();
 
     // Drain any commands remaining in the running or submitted queues after
-    // the worker thread exits (e.g. flushed present-wait commands re-queued
-    // while m_bStopWorkThread was being observed).
+    // the worker thread exits or during adapter teardown.
     while (VioGpuCommand *cmd = DequeueRunning())
     {
-        cmd->FreeUnrun();
+        cmd->CompleteForTeardown();
     }
     while (VioGpuCommand *cmd = DequeueSubmitted())
     {
-        cmd->FreeUnrun();
+        cmd->CompleteForTeardown();
     }
     m_running = 0;
 
@@ -1042,6 +1072,7 @@ void VioGpuCommander::PreemptHold(UINT *lastDequeued)
     KIRQL oldIrql;
     LockQueue(&oldIrql);
     m_PreemptHold = TRUE;
+    InterlockedExchange(&m_PreemptHeld, 1);
     *lastDequeued = m_LastDequeuedFenceId;
     UnlockQueue(oldIrql);
 }
@@ -1051,6 +1082,7 @@ void VioGpuCommander::PreemptRelease(UINT dropThrough)
     KIRQL oldIrql;
     LockQueue(&oldIrql);
     m_PreemptHold = FALSE;
+    InterlockedExchange(&m_PreemptHeld, 0);
     // 0 is never a submission id: it means "resume, drop nothing".
     m_DropActive = dropThrough != 0;
     m_DropThroughFenceId = dropThrough;

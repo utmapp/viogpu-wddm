@@ -309,9 +309,10 @@ UINT VioGpuAdapter::ResetFenceStateFromTimeout(void)
         MFenceMapUnpin(d->Phys); // dropped unwritten: dxgkrnl re-owns the packet
         delete d;
     }
-    // Release any parked present-wait consumers and advance the retirement
-    // floor so pre-reset tokens cannot strand packets across a TDR reset.
+    // Release any parked present-wait and gate consumers and advance the
+    // retirement floor so pre-reset tokens cannot strand packets across a TDR reset.
     PresentWaitFlushAll(TRUE);
+    GateFlushAll();
     return ctx.FenceId;
 }
 
@@ -383,9 +384,10 @@ void VioGpuAdapter::ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engi
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("<---> %s preempt fence %u PENDING until fence %u completes\n",
                   __FUNCTION__, preemptFenceId, target));
-        // Unpark any present-wait consumers so a pending preemption is never
-        // stalled behind a token wait.
+        // Unpark any present-wait and gate consumers so a pending preemption is
+        // never stalled behind a token wait.
         PresentWaitFlushAll(FALSE);
+        GateFlushAll();
     }
 }
 
@@ -434,6 +436,7 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
     *((UINT *)&m_Flags) = 0;
+    m_Stopping = 0;
     RtlZeroMemory(&m_DxgkInterface, sizeof(m_DxgkInterface));
     RtlZeroMemory(&m_DeviceInfo, sizeof(m_DeviceInfo));
     RtlZeroMemory(&m_PointerShape, sizeof(m_PointerShape));
@@ -482,14 +485,9 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     InitializeListHead(&m_GateList);
     InitializeListHead(&m_PresentWaitList);
     InitializeListHead(&m_MFenceDeferList);
-    // Parked-gate deadline scan.  Started here and cancelled in the
-    // destructor; an empty-list pass is a spinlock acquire + list-head check
-    // every period, which is noise.
+    // Parked-gate deadline scan.  Initialised here and armed in StartDevice().
     KeInitializeTimer(&m_GateExpiryTimer);
     KeInitializeDpc(&m_GateExpiryDpc, GateExpiryDpcRoutine, this);
-    LARGE_INTEGER gateDue;
-    gateDue.QuadPart = -10000LL * VIOGPU_GATE_EXPIRY_PERIOD_MS;
-    KeSetTimerEx(&m_GateExpiryTimer, gateDue, VIOGPU_GATE_EXPIRY_PERIOD_MS, &m_GateExpiryDpc);
 }
 
 VioGpuAdapter::~VioGpuAdapter(void)
@@ -497,21 +495,29 @@ VioGpuAdapter::~VioGpuAdapter(void)
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 
+    InterlockedExchange(&m_Stopping, 1);
+    m_Flags.DriverStarted = FALSE;
     CloseResolutionEvent();
     // Stop the gate-expiry scan before the list is torn down; flush so a
     // DPC already in flight has finished touching the adapter.
-    KeCancelTimer(&m_GateExpiryTimer);
-    KeFlushQueuedDpcs();
+    StopGateExpiryTimer();
+    vidpn.StopFlipThread();
+    PresentWaitFlushAll(TRUE);
+    GateFlushAll();
+    commander.Stop();
     VioGpuAdapterClose();
     HWClose();
-    ExDeleteNPagedLookasideList(&m_PresentFenceLookaside);
+    // Drain any commands or callbacks re-queued by HWClose()'s m_GpuBuf.Close().
+    PresentWaitFlushAll(TRUE);
+    GateFlushAll();
+    commander.DrainQueues();
 
     // Gate entries: every armed entry's event-ring fence has completed by
-    // now (HWClose drains the ctrl queue), so anything left is a fired
-    // entry whose VIOGPU_CMD_GATE never arrived (guest died between the
-    // escape and the submit).  Parked consumers cannot exist here -- their
-    // packets would still be running -- but complete any defensively so
-    // the commander can drain.
+    // now (HWClose drains the ctrl queue via m_GpuBuf.Close), so anything
+    // left is a fired entry whose VIOGPU_CMD_GATE never arrived (guest died
+    // between the escape and the submit).  Parked consumers cannot exist
+    // here -- their packets would still be running -- but complete any
+    // defensively so the commander can drain.
     while (!IsListEmpty(&m_GateList))
     {
         GATE_TOKEN_CTX *g = CONTAINING_RECORD(RemoveHeadList(&m_GateList), GATE_TOKEN_CTX, Entry);
@@ -544,7 +550,23 @@ VioGpuAdapter::~VioGpuAdapter(void)
         delete d;
     }
     MFenceMapRelease();
+    ExDeleteNPagedLookasideList(&m_PresentFenceLookaside);
     m_Id = 0;
+}
+
+void VioGpuAdapter::StartGateExpiryTimer(void)
+{
+    PAGED_CODE();
+    LARGE_INTEGER gateDue;
+    gateDue.QuadPart = -10000LL * VIOGPU_GATE_EXPIRY_PERIOD_MS;
+    KeSetTimerEx(&m_GateExpiryTimer, gateDue, VIOGPU_GATE_EXPIRY_PERIOD_MS, &m_GateExpiryDpc);
+}
+
+void VioGpuAdapter::StopGateExpiryTimer(void)
+{
+    PAGED_CODE();
+    KeCancelTimer(&m_GateExpiryTimer);
+    KeFlushQueuedDpcs();
 }
 
 BOOLEAN VioGpuAdapter::CheckHardware()
@@ -594,6 +616,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
     VIOGPU_ASSERT(pDxgkInterface != NULL);
     VIOGPU_ASSERT(pNumberOfViews != NULL);
     VIOGPU_ASSERT(pNumberOfChildren != NULL);
+    InterlockedExchange(&m_Stopping, 0);
     RtlCopyMemory(&m_DxgkInterface, pDxgkInterface, sizeof(m_DxgkInterface));
 
     Status = m_DxgkInterface.DxgkCbGetDeviceInformation(m_DxgkInterface.DeviceHandle, &m_DeviceInfo);
@@ -674,6 +697,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
         return STATUS_UNSUCCESSFUL;
     }
 
+    StartGateExpiryTimer();
     m_Flags.DriverStarted = TRUE;
 
     m_AdapterLuid = pDxgkStartInfo->AdapterLuid;
@@ -685,11 +709,21 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
 NTSTATUS VioGpuAdapter::StopDevice(VOID)
 {
     PAGED_CODE();
+    InterlockedExchange(&m_Stopping, 1);
     m_Flags.DriverStarted = FALSE;
-    // Flush parked present-wait consumers before stopping the commander so
-    // re-queued commands drain cleanly and no new waits park while stopping.
+    StopGateExpiryTimer();
+    vidpn.StopFlipThread();
+    // Flush parked waits before stopping the commander so re-queued commands
+    // drain cleanly and no new waits park while stopping.
     PresentWaitFlushAll(TRUE);
+    GateFlushAll();
     commander.Stop();
+    VioGpuAdapterClose();
+    HWClose();
+    // Drain any commands or callbacks re-queued by HWClose()'s m_GpuBuf.Close().
+    PresentWaitFlushAll(TRUE);
+    GateFlushAll();
+    commander.DrainQueues();
 
     return STATUS_SUCCESS;
 }
@@ -1649,6 +1683,10 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
             }
         case VIOGPU_SUBMIT_PRESENT_FENCE:
             {
+                if (IsStopping())
+                {
+                    return STATUS_DEVICE_NOT_READY;
+                }
                 size = sizeof(VIOGPU_PRESENT_FENCE_REQ);
                 if (pVioGpuEscape->DataLength < size)
                 {
@@ -1714,8 +1752,23 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                     }
                     return STATUS_INSUFFICIENT_RESOURCES;
                 }
+                ULONGLONG token = PresentTokenSubmit();
+                if (token == 0)
+                {
+                    ExFreeToNPagedLookasideList(&m_PresentFenceLookaside, pCtx);
+                    pVioGpuEscape->PresentFence.DirectOk = 0;
+                    if (pEvent != NULL)
+                    {
+                        ObDereferenceObject(pEvent);
+                    }
+                    if (pAppEvent != NULL)
+                    {
+                        ObDereferenceObject(pAppEvent);
+                    }
+                    return STATUS_DEVICE_NOT_READY;
+                }
                 pCtx->pAdapter = this;
-                pCtx->Token = PresentTokenSubmit();
+                pCtx->Token = token;
                 pCtx->pEvent = pEvent;
                 pCtx->pAppEvent = pAppEvent;
 
@@ -1760,6 +1813,10 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
             }
         case VIOGPU_ARM_GATE:
             {
+                if (IsStopping())
+                {
+                    return STATUS_DEVICE_NOT_READY;
+                }
                 size = sizeof(VIOGPU_GATE_ARM_REQ);
                 if (pVioGpuEscape->DataLength < size)
                 {
@@ -1778,6 +1835,10 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
             }
         case VIOGPU_PRESENT_GATE_HINT:
             {
+                if (IsStopping())
+                {
+                    return STATUS_DEVICE_NOT_READY;
+                }
                 return MarkThreadTokenPacketGate(PsGetCurrentThreadId()) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
             }
         default:
@@ -1982,7 +2043,7 @@ void VioGpuAdapter::PresentWaitConsume(ULONGLONG token, void (*cb)(void *, void 
     {
         KIRQL oldIrql;
         KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
-        if (!IsDriverActive() || !PresentTokenPendingLocked(token))
+        if (!IsDriverActive() || IsStopping() || commander.IsPreemptHeld() || !PresentTokenPendingLocked(token))
         {
             immediate = TRUE;
         }
@@ -2073,6 +2134,51 @@ void VioGpuAdapter::PresentWaitFlushAll(BOOLEAN advanceFloor)
     }
 }
 
+// Unconditionally complete every parked gate consumer (used on TDR reset,
+// pending preemption, and device stop).  <= DISPATCH_LEVEL.
+void VioGpuAdapter::GateFlushAll(void)
+{
+    LIST_ENTRY flushed;
+    InitializeListHead(&flushed);
+    LIST_ENTRY reaped;
+    InitializeListHead(&reaped);
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_GateLock, &oldIrql);
+    for (LIST_ENTRY *e = m_GateList.Flink; e != &m_GateList;)
+    {
+        GATE_TOKEN_CTX *g = CONTAINING_RECORD(e, GATE_TOKEN_CTX, Entry);
+        e = e->Flink;
+        while (!IsListEmpty(&g->Consumers))
+        {
+            InsertTailList(&flushed, RemoveHeadList(&g->Consumers));
+        }
+        if (g->Fired)
+        {
+            RemoveEntryList(&g->Entry);
+            InsertTailList(&reaped, &g->Entry);
+        }
+        else
+        {
+            g->Consumed = TRUE;
+            g->Expired = TRUE;
+            g->ParkTime = 0;
+        }
+    }
+    KeReleaseSpinLock(&m_GateLock, oldIrql);
+
+    while (!IsListEmpty(&flushed))
+    {
+        GATE_CONSUMER *c = CONTAINING_RECORD(RemoveHeadList(&flushed), GATE_CONSUMER, Entry);
+        c->Cb(c->Ctx, NULL, NULL);
+        delete c;
+    }
+    while (!IsListEmpty(&reaped))
+    {
+        delete CONTAINING_RECORD(RemoveHeadList(&reaped), GATE_TOKEN_CTX, Entry);
+    }
+}
+
 // Parked-gate deadline scan (period + rationale at the declaration).  Runs
 // at DISPATCH; the consumer callback (VioGpuCommand::QueueRunningCb) is
 // DPC-safe by contract -- GateFenceCb already invokes it from the response
@@ -2086,7 +2192,7 @@ VOID VioGpuAdapter::GateExpiryDpcRoutine(_In_ struct _KDPC *Dpc,
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
     VioGpuAdapter *a = (VioGpuAdapter *)DeferredContext;
-    if (a == NULL)
+    if (a == NULL || a->IsStopping())
     {
         return;
     }
@@ -2217,6 +2323,15 @@ void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void
             RemoveEntryList(&g->Entry);
             gToDelete = g;
         }
+        immediate = TRUE;
+    }
+    else if (!IsDriverActive() || IsStopping() || commander.IsPreemptHeld())
+    {
+        // Adapter stopping, inactive, or preemption held: do not park.
+        // Mark Consumed/Expired and leave g listed for GateFenceCb to free,
+        // matching the expiry/OOM path.
+        g->Consumed = TRUE;
+        g->Expired = TRUE;
         immediate = TRUE;
     }
     else if (c != NULL)
@@ -3157,6 +3272,7 @@ void VioGpuAdapter::VioGpuAdapterClose()
             },
             this, 0, &syncRet);
         virtio_device_reset(&m_VioDev);
+        KeFlushQueuedDpcs();
         virtio_delete_queues(&m_VioDev);
         ctrlQueue.Close();
         m_CursorQueue.Close();
@@ -3350,6 +3466,7 @@ NTSTATUS VioGpuAdapter::HWInit(PCM_RESOURCE_LIST pResList)
         return status;
     }
 
+    m_bStopWorkThread = FALSE;
     status = PsCreateSystemThread(&threadHandle,
                                   (ACCESS_MASK)0,
                                   NULL,
@@ -3474,6 +3591,7 @@ NTSTATUS VioGpuAdapter::HWClose(void)
     }
 
     frameSegment.Close();
+    m_GpuBuf.Close();
 
     DbgPrint(TRACE_LEVEL_INFORMATION, ("<--- %s\n", __FUNCTION__));
 

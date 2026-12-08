@@ -109,6 +109,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     DEVICE_POWER_STATE m_MonitorPowerState;
     DEVICE_POWER_STATE m_AdapterPowerState;
     DRIVER_STATUS_FLAG m_Flags;
+    volatile LONG m_Stopping = 0;
 
     DXGKARG_SETPOINTERSHAPE m_PointerShape;
 
@@ -144,6 +145,10 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     BOOLEAN IsDriverActive() const
     {
         return m_Flags.DriverStarted;
+    }
+    BOOLEAN IsStopping() const
+    {
+        return InterlockedCompareExchange(const_cast<volatile LONG *>(&m_Stopping), 0, 0) != 0 ? TRUE : FALSE;
     }
     BOOLEAN IsHardwareInit() const
     {
@@ -419,6 +424,11 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         // initialised.
         KIRQL oldIrql;
         KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
+        if (IsStopping())
+        {
+            KeReleaseSpinLock(&m_PresentTokenLock, oldIrql);
+            return 0;
+        }
         ULONGLONG token = (ULONGLONG)InterlockedIncrement64(&m_PresentTokenNext);
         // Clear this token's ring slot before handing it out.  Bits are
         // normally cleared as the contiguous watermark absorbs them, but a
@@ -684,6 +694,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     };
     NTSTATUS GateArm(class VioGpuDevice *pDevice, ULONG ringIdx, ULONGLONG *outToken);
     void GateConsume(ULONGLONG token, void (*cb)(void *, void *, void *), void *ctx, UINT fenceId);
+    void GateFlushAll(void);
     static void GateFenceCb(void *ctx, void *, void *);
 
     // Parked-gate deadline.  A gate token fires only if its host render
@@ -705,6 +716,8 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
                                      _In_opt_ PVOID DeferredContext,
                                      _In_opt_ PVOID SystemArgument1,
                                      _In_opt_ PVOID SystemArgument2);
+    void StartGateExpiryTimer(void);
+    void StopGateExpiryTimer(void);
     KTIMER m_GateExpiryTimer;
     KDPC m_GateExpiryDpc;
 

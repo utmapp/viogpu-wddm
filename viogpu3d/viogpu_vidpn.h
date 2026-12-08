@@ -43,6 +43,7 @@ class VioGpuVidPN
     NTSTATUS AcquirePostDisplayOwnership();
     void ReleasePostDisplayOwnership(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId, DXGK_DISPLAY_INFORMATION *pDisplayInfo);
     void Powerdown();
+    void StopFlipThread(void);
 
     NTSTATUS IsVidPnSourceModeFieldsValid(CONST D3DKMDT_VIDPN_SOURCE_MODE *pSourceMode) const;
     NTSTATUS IsVidPnPathFieldsValid(CONST D3DKMDT_VIDPN_PRESENT_PATH *pPath) const;
@@ -268,6 +269,7 @@ class VioGpuVidPN
     // Non-paged acquire/clear/release wrapper for PAGE-code callers (the
     // destructor): code holding m_sourceLock must not fault.
     void FlipQueueClear();
+    VioGpuAllocation *TakeSourceRes();
 
     // What is ACTUALLY on screen, as opposed to what has been latched.
     // dxgkrnl retires a queued flip -- and frees the primary it displaced --
@@ -337,4 +339,5 @@ class VioGpuVidPN
     // fill fresh objects with 0xCD rather than zeroes.
     PETHREAD m_pFlipThread = NULL;
     BOOL m_shouldFlipStop = false;
+    BOOLEAN m_flipThreadLeaked = FALSE;
 };
