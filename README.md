@@ -211,6 +211,30 @@ The kernel driver loads without a reboot. A healthy `viogpu3d` install shows
 the *Red Hat VirtIO GPU 3D controller* device as *Started*, and Direct3D device
 creation succeeds on the `0x1af4` adapter.
 
+### Testing hardware pointers in viogpu3d
+
+The default is unchanged (`HWCursor=0`). To opt in, find the VirtIO display
+adapter's **Driver key** in Device Manager → Details. Under
+`HKLM\SYSTEM\CurrentControlSet\Control\Class\<driver key>`, set the
+`HWCursor` DWORD to `1` and reboot. Set it back to `0` and reboot to opt out.
+
+On the primary display, move the arrow into a text field and back, then
+hide and show the pointer without moving it. With QEMU's
+`virtio_gpu_update_cursor` trace enabled, expect updates with a nonzero
+resource for visible shapes, moves while dragging, and an update with
+resource zero on hide. A new shape needs a completed 64×64 transfer.
+If there is no traffic, check the active driver version, driver key and
+pointer size. The driver advertises at most 64×64. Host images approximate
+screen inversion with white pixels outlined in black.
+
+Run the conversion and command tests from a Windows developer prompt
+without installing the driver.
+
+```
+cl /W4 /WX /EHsc /MT tools\cursor-test.cpp user32.lib gdi32.lib
+cursor-test.exe
+```
+
 ## Troubleshooting
 
 - **The `viogpu3d` build warns that `VIOGPU_UMD_DIR` is not set and produces no

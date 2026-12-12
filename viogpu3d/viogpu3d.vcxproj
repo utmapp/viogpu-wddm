@@ -467,6 +467,7 @@
     <ClInclude Include="viogpu_device.h" />
     <ClInclude Include="trace.h" />
     <ClInclude Include="viogpu_allocation.h" />
+    <ClInclude Include="cursor.h" />
     <ClInclude Include="viogpu_adapter.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="viogpu_vidpn.h" />
