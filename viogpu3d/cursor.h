@@ -1,7 +1,7 @@
 #pragma once
 
-// MOVE_CURSOR only changes the position. Use UPDATE_CURSOR with resource
-// zero to hide, and rebind the image on the first visible position.
+// Some hosts ignore resource_id on MOVE_CURSOR. Use UPDATE_CURSOR to
+// hide and rebind so visibility works on both kinds of host.
 // Commit visibility only after the command has entered the virtqueue.
 class CursorBinding
 {

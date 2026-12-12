@@ -111,8 +111,6 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     DEVICE_POWER_STATE m_AdapterPowerState;
     DRIVER_STATUS_FLAG m_Flags;
 
-    DXGKARG_SETPOINTERSHAPE m_PointerShape;
-
     VirtIODevice m_VioDev;
     CPciResources m_PciResources;
 

@@ -430,7 +430,6 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     *((UINT *)&m_Flags) = 0;
     RtlZeroMemory(&m_DxgkInterface, sizeof(m_DxgkInterface));
     RtlZeroMemory(&m_DeviceInfo, sizeof(m_DeviceInfo));
-    RtlZeroMemory(&m_PointerShape, sizeof(m_PointerShape));
     m_pCursorBuf = NULL;
     ExInitializeFastMutex(&m_CursorLock);
     m_CursorShapeValid = FALSE;
@@ -692,9 +691,8 @@ NTSTATUS VioGpuAdapter::StopDevice(VOID)
     // The pointer belongs to whoever owns the display next (the basic display
     // driver after StopDeviceAndReleasePostDisplayOwnership): take the host
     // cursor down so it does not linger over that driver's software pointer.
-    DestroyCursor(TRUE, TRUE);
-
     m_Flags.DriverStarted = FALSE;
+    DestroyCursor(TRUE, TRUE);
     return STATUS_SUCCESS;
 }
 
@@ -1997,6 +1995,11 @@ NTSTATUS VioGpuAdapter::SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSet
 
     NTSTATUS status = STATUS_SUCCESS;
     ExAcquireFastMutex(&m_CursorLock);
+    if (!IsDriverActive())
+    {
+        ExReleaseFastMutex(&m_CursorLock);
+        return STATUS_UNSUCCESSFUL;
+    }
     if (!ConvertPointerShape(pSetPointerShape))
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s unsupported pointer shape\n", __FUNCTION__));
@@ -2048,6 +2051,11 @@ NTSTATUS VioGpuAdapter::SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION
 
     NTSTATUS status = STATUS_SUCCESS;
     ExAcquireFastMutex(&m_CursorLock);
+    if (!IsDriverActive())
+    {
+        ExReleaseFastMutex(&m_CursorLock);
+        return STATUS_SUCCESS;
+    }
     // Record what Windows asked for even without a shape yet, so the upload
     // of the first shape places and shows it.  X and Y are meaningless while
     // the pointer is invisible; keep the last visible position.
@@ -3371,6 +3379,9 @@ void VioGpuAdapter::VioGpuAdapterClose()
 
     if (IsHardwareInit())
     {
+        // Drain any upload while the host can still signal its fence.
+        // Once HardwareInit is clear, pointer callbacks only cache state.
+        ExAcquireFastMutex(&m_CursorLock);
         // The ISR samples IsHardwareInit() and then dereferences
         // ctrlQueue / m_CursorQueue / m_VioDev. Flip the flag and
         // disable interrupts under DxgkCb-synchronisation so the
@@ -3387,6 +3398,7 @@ void VioGpuAdapter::VioGpuAdapterClose()
                 return TRUE;
             },
             this, 0, &syncRet);
+        ExReleaseFastMutex(&m_CursorLock);
         virtio_device_reset(&m_VioDev);
         virtio_delete_queues(&m_VioDev);
         ctrlQueue.Close();
