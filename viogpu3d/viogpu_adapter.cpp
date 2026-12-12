@@ -1078,14 +1078,13 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 pDriverCaps->SupportNonVGA = TRUE;
 
                 // Hardware pointer through the cursor virtqueue, opt-in via
-                // the HWCursor registry value (see SetPointerShape).  Only the
-                // formats ConvertPointerShape handles are claimed; Windows
-                // draws any other pointer (monochrome) in software.
+                // the HWCursor registry value (see SetPointerShape).
                 if (IsPointerEnabled())
                 {
                     pDriverCaps->MaxPointerWidth = POINTER_SIZE;
                     pDriverCaps->MaxPointerHeight = POINTER_SIZE;
                     pDriverCaps->PointerCaps.Value = 0;
+                    pDriverCaps->PointerCaps.Monochrome = 1;
                     pDriverCaps->PointerCaps.Color = 1;
                     pDriverCaps->PointerCaps.MaskedColor = 1;
                 }
@@ -1845,95 +1844,11 @@ NTSTATUS VioGpuAdapter::StopDeviceAndReleasePostDisplayOwnership(_In_ D3DDDI_VID
 // enough that a wedged host costs one stalled pointer update, not a hang.
 #define VIOGPU_CURSOR_UPLOAD_TIMEOUT_MS 100
 
-// Placeholder for a screen-inverting (XOR) pixel during conversion; never a
-// final value (converted pixels are either fully opaque or 0).
-#define VIOGPU_CURSOR_INVERTED 0x80000000UL
-
 BOOLEAN VioGpuAdapter::ConvertPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape)
 {
     PAGED_CODE();
 
-    UINT width = pSetPointerShape->Width;
-    UINT height = pSetPointerShape->Height;
-    PULONG dst = (PULONG)m_CursorSegment.GetVirtualAddress();
-
-    if (dst == NULL || pSetPointerShape->pPixels == NULL || width == 0 || height == 0 || width > POINTER_SIZE ||
-        height > POINTER_SIZE || pSetPointerShape->Pitch < width * 4)
-    {
-        return FALSE;
-    }
-    if (!pSetPointerShape->Flags.Color && !pSetPointerShape->Flags.MaskedColor)
-    {
-        // Monochrome is not claimed in the caps.
-        return FALSE;
-    }
-
-    // The whole 64x64 image is transferred, so clear what a smaller shape
-    // does not cover.
-    RtlZeroMemory(dst, POINTER_SIZE * POINTER_SIZE * 4);
-
-    BOOLEAN inverted = FALSE;
-    for (UINT y = 0; y < height; y++)
-    {
-        CONST ULONG *src = (CONST ULONG *)((CONST BYTE *)pSetPointerShape->pPixels + (SIZE_T)y * pSetPointerShape->Pitch);
-        PULONG row = dst + y * POINTER_SIZE;
-        for (UINT x = 0; x < width; x++)
-        {
-            ULONG px = src[x];
-            if (pSetPointerShape->Flags.Color)
-            {
-                // A8R8G8B8 with per-pixel alpha: B8G8R8A8 in memory order,
-                // which is the resource's format.
-                row[x] = px;
-            }
-            else if ((px >> 24) == 0)
-            {
-                // MaskedColor, mask 0: the RGB value replaces the screen.
-                row[x] = 0xFF000000UL | (px & 0x00FFFFFFUL);
-            }
-            else if ((px & 0x00FFFFFFUL) == 0)
-            {
-                // Mask 0xFF, XOR with 0: the screen shows through.
-                row[x] = 0;
-            }
-            else
-            {
-                // Mask 0xFF, XOR with a colour: the host cursor is plain
-                // ARGB and cannot invert the screen.
-                row[x] = VIOGPU_CURSOR_INVERTED;
-                inverted = TRUE;
-            }
-        }
-    }
-
-    if (inverted)
-    {
-        // Same approximation as QEMU's cursor_set_mono: draw inverting pixels
-        // white and outline them in black, so an XOR pointer such as the text
-        // I-beam stays visible on both light and dark backgrounds.
-        for (UINT y = 0; y < POINTER_SIZE; y++)
-        {
-            for (UINT x = 0; x < POINTER_SIZE; x++)
-            {
-                UINT i = y * POINTER_SIZE + x;
-                if (dst[i] == 0 && ((x > 0 && dst[i - 1] == VIOGPU_CURSOR_INVERTED) ||
-                                    (x + 1 < POINTER_SIZE && dst[i + 1] == VIOGPU_CURSOR_INVERTED) ||
-                                    (y > 0 && dst[i - POINTER_SIZE] == VIOGPU_CURSOR_INVERTED) ||
-                                    (y + 1 < POINTER_SIZE && dst[i + POINTER_SIZE] == VIOGPU_CURSOR_INVERTED)))
-                {
-                    dst[i] = 0xFF000000UL;
-                }
-            }
-        }
-        for (UINT i = 0; i < POINTER_SIZE * POINTER_SIZE; i++)
-        {
-            if (dst[i] == VIOGPU_CURSOR_INVERTED)
-            {
-                dst[i] = 0xFFFFFFFFUL;
-            }
-        }
-    }
-    return TRUE;
+    return ConvertCursor<POINTER_SIZE>((PULONG)m_CursorSegment.GetVirtualAddress(), pSetPointerShape);
 }
 
 BOOLEAN VioGpuAdapter::CreateCursor(void)
@@ -1985,7 +1900,6 @@ BOOLEAN VioGpuAdapter::QueueCursorCommand(UINT type, UINT resId, INT x, INT y)
     // corner, which the host reads back as a signed value.
     crsr->pos.x = (ULONG)x;
     crsr->pos.y = (ULONG)y;
-    // For MOVE_CURSOR the host takes resource_id as "visible": 0 hides.
     crsr->resource_id = resId;
     crsr->hot_x = m_CursorHotX;
     crsr->hot_y = m_CursorHotY;
@@ -2013,17 +1927,19 @@ BOOLEAN VioGpuAdapter::UploadCursor(void)
     {
         return FALSE;
     }
-    // UPDATE_CURSOR also positions and shows the cursor, so give it the last
-    // position, and hide it again when Windows last asked for it hidden.
-    if (!QueueCursorCommand(VIRTIO_GPU_CMD_UPDATE_CURSOR, resid, m_CursorX, m_CursorY))
+    return PresentCursor(TRUE);
+}
+
+BOOLEAN VioGpuAdapter::PresentCursor(BOOLEAN newShape)
+{
+    PAGED_CODE();
+
+    const UINT id = m_CursorVisible && m_CursorShapeValid && m_pCursorBuf ? m_pCursorBuf->GetId() : 0;
+    return m_CursorBinding.Present(id, newShape != FALSE, [this](bool update, UINT resource)
     {
-        return FALSE;
-    }
-    if (!m_CursorVisible)
-    {
-        QueueCursorCommand(VIRTIO_GPU_CMD_MOVE_CURSOR, 0, m_CursorX, m_CursorY);
-    }
-    return TRUE;
+        return QueueCursorCommand(update ? VIRTIO_GPU_CMD_UPDATE_CURSOR : VIRTIO_GPU_CMD_MOVE_CURSOR,
+                                  resource, m_CursorX, m_CursorY);
+    });
 }
 
 void VioGpuAdapter::DestroyCursor(BOOLEAN hostAlive, BOOLEAN forgetShape)
@@ -2049,6 +1965,7 @@ void VioGpuAdapter::DestroyCursor(BOOLEAN hostAlive, BOOLEAN forgetShape)
         delete m_pCursorBuf;
         m_pCursorBuf = NULL;
     }
+    m_CursorBinding.Reset();
     if (forgetShape)
     {
         m_CursorShapeValid = FALSE;
@@ -2103,7 +2020,7 @@ NTSTATUS VioGpuAdapter::SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSet
     {
         // Windows draws this shape in software: do not leave the previous
         // hardware cursor on screen next to it.
-        QueueCursorCommand(VIRTIO_GPU_CMD_MOVE_CURSOR, 0, m_CursorX, m_CursorY);
+        PresentCursor(FALSE);
     }
     ExReleaseFastMutex(&m_CursorLock);
 
@@ -2142,17 +2059,16 @@ NTSTATUS VioGpuAdapter::SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION
     }
     if (IsHardwareInit())
     {
-        BOOLEAN show = m_CursorVisible && m_CursorShapeValid;
-        if (show && m_pCursorBuf == NULL && !UploadCursor())
+        if (m_CursorVisible && m_CursorShapeValid && !m_pCursorBuf)
         {
-            // The resource did not survive a reset and cannot be recreated:
-            // stop retrying (each try waits) until Windows sets a new shape.
-            m_CursorShapeValid = FALSE;
-            show = FALSE;
-            status = STATUS_UNSUCCESSFUL;
+            // UploadCursor already binds and positions the restored shape.
+            if (!UploadCursor())
+            {
+                m_CursorShapeValid = FALSE;
+                status = STATUS_UNSUCCESSFUL;
+            }
         }
-        if (m_pCursorBuf != NULL &&
-            !QueueCursorCommand(VIRTIO_GPU_CMD_MOVE_CURSOR, show ? m_pCursorBuf->GetId() : 0, m_CursorX, m_CursorY))
+        else if (!PresentCursor(FALSE))
         {
             status = STATUS_UNSUCCESSFUL;
         }

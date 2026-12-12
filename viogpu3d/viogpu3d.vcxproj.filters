@@ -75,6 +75,9 @@
     <ClInclude Include="driver.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="cursor.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="viogpu_adapter.h">
       <Filter>Header Files</Filter>
     </ClInclude>

@@ -30,6 +30,7 @@
 #pragma once
 
 #include "handle.h"
+#include "cursor.h"
 #include "viogpu_allocation.h"
 #include "viogpu_queue.h"
 #include "viogpu_command.h"
@@ -139,6 +140,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     UINT m_CursorHotY;
     // Last position and visibility from DxgkDdiSetPointerPosition.
     BOOLEAN m_CursorVisible;
+    CursorBinding m_CursorBinding;
     INT m_CursorX;
     INT m_CursorY;
 
@@ -867,6 +869,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     BOOLEAN ConvertPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape);
     BOOLEAN CreateCursor(void);
     BOOLEAN UploadCursor(void);
+    BOOLEAN PresentCursor(BOOLEAN newShape);
     BOOLEAN QueueCursorCommand(UINT type, UINT resId, INT x, INT y);
     // hostAlive: the device was not reset, so the host resource is freed with
     // commands; otherwise only the guest side is dropped.  forgetShape: also
