@@ -843,13 +843,9 @@ void CtrlQueue::TransferToHost2D(UINT res_id, ULONG offset, UINT width, UINT hei
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 }
 
-// TRANSFER_TO_HOST_2D, then wait for the host's response.  The host answers a
-// command without VIRTIO_GPU_FLAG_FENCE once it has processed it, and the
-// control queue is FIFO, so success also proves that every earlier control
-// command (the resource's CREATE_2D and ATTACH_BACKING) was processed.  This
-// is what a command on ANOTHER virtqueue that reads the resource has to wait
-// for: the cursor queue is not ordered against the control queue, and an
-// UPDATE_CURSOR that overtakes the transfer shows the previous contents.
+// The cursor queue can overtake an unfenced control-queue transfer.
+// Require the completion fence before exposing the new pixels to scanout
+// (Virtio 1.3, cursor queue).
 BOOLEAN CtrlQueue::TransferToHost2DSync(UINT res_id,
                                         ULONG offset,
                                         UINT width,
@@ -872,6 +868,9 @@ BOOLEAN CtrlQueue::TransferToHost2DSync(UINT res_id,
     RtlZeroMemory(cmd, sizeof(*cmd));
 
     cmd->hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+    const ULONGLONG fence = InterlockedIncrement64(&m_FenceIdr);
+    cmd->hdr.flags = VIRTIO_GPU_FLAG_FENCE;
+    cmd->hdr.fence_id = fence;
     cmd->resource_id = res_id;
     cmd->offset = offset;
     cmd->r.width = width;
@@ -912,7 +911,10 @@ BOOLEAN CtrlQueue::TransferToHost2DSync(UINT res_id,
     VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
 
     PGPU_CTRL_HDR resp = (PGPU_CTRL_HDR)vbuf->resp_buf;
-    bool error = resp == NULL || resp->type >= VIRTIO_GPU_RESP_ERR_UNSPEC;
+    // A local completion on queue teardown also wakes the waiter, with
+    // a zeroed response. It must never authorize an UPDATE_CURSOR.
+    bool error = !resp || resp->type != VIRTIO_GPU_RESP_OK_NODATA ||
+                 !(resp->flags & VIRTIO_GPU_FLAG_FENCE) || resp->fence_id != fence;
     if (error)
     {
         DbgPrint(TRACE_LEVEL_ERROR,
